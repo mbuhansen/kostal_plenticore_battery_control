@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_UNIT_ID,
+    CONF_PORT,
     DEFAULT_PORT,
     DEFAULT_UNIT_ID,
     DOMAIN,
@@ -116,7 +117,8 @@ from .const import (
     REG_GRID_ENERGY_IMPORTED_WH,
     REG_SENSOR_TYPE,
     CONF_KSEM_HOST,
-    KSEM_PORT,
+    CONF_KSEM_PORT,
+    DEFAULT_KSEM_PORT,
     KSEM_SLAVE_ID,
     REG_KSEM_ENERGY_IMPORTED,
     REG_KSEM_ENERGY_EXPORTED,
@@ -958,7 +960,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data.setdefault(DOMAIN, {})
 
     host = entry.data[CONF_HOST]
-    port = DEFAULT_PORT  # Always 1502 for Plenticore
+    # Entries created before the port was configurable have none stored
+    port = entry.data.get(CONF_PORT, DEFAULT_PORT)
     unit_id = DEFAULT_UNIT_ID  # Always 71 for Plenticore battery management
     timeout = entry.data.get(CONF_MODBUS_TIMEOUT, DEFAULT_MODBUS_TIMEOUT)
 
@@ -1018,15 +1021,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Set up KSEM handler if configured
     ksem_handler: KostalModbusHandler | None = None
     ksem_host = entry.data.get(CONF_KSEM_HOST, "").strip()
+    ksem_port = entry.data.get(CONF_KSEM_PORT, DEFAULT_KSEM_PORT)
     if ksem_host:
-        ksem_handler = KostalModbusHandler(ksem_host, KSEM_PORT, KSEM_SLAVE_ID)
+        ksem_handler = KostalModbusHandler(ksem_host, ksem_port, KSEM_SLAVE_ID)
         # KSEM always uses big-endian word order (ABCD) — no word swap
         ksem_handler._word_swapped_32bit = False
         try:
             await ksem_handler.connect()
-            _LOGGER.info("Connected to KSEM at %s:%s", ksem_host, KSEM_PORT)
+            _LOGGER.info("Connected to KSEM at %s:%s", ksem_host, ksem_port)
         except Exception as err:
-            _LOGGER.warning("Cannot connect to KSEM at %s — energy sensors will be unavailable: %s", ksem_host, err)
+            _LOGGER.warning("Cannot connect to KSEM at %s:%s — energy sensors will be unavailable: %s", ksem_host, ksem_port, err)
             ksem_handler = None
 
     data = KostalData(

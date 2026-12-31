@@ -25,9 +25,9 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
-    DEFAULT_PORT, DOMAIN, CONF_MODBUS_TIMEOUT, DEFAULT_MODBUS_TIMEOUT, DEFAULT_UNIT_ID,
+    CONF_PORT, DEFAULT_PORT, DOMAIN, CONF_MODBUS_TIMEOUT, DEFAULT_MODBUS_TIMEOUT, DEFAULT_UNIT_ID,
     CONF_INVERTER_TYPE, INVERTER_TYPE_HYBRID, INVERTER_TYPE_BI,
-    CONF_KSEM_HOST, KSEM_PORT, KSEM_SLAVE_ID,
+    CONF_KSEM_HOST, CONF_KSEM_PORT, DEFAULT_KSEM_PORT, KSEM_SLAVE_ID, REG_KSEM_ENERGY_IMPORTED,
     REG_SENSOR_TYPE, REG_BATTERY_MGMT_MODE,
     BATTERY_MGMT_MODE_MODBUS, BATTERY_MGMT_MODE_MAP,
     SENSOR_TYPE_KSEM, SENSOR_TYPE_NONE,
@@ -67,6 +67,45 @@ def _grid_entity_field(current: str | None) -> vol.Optional:
     return vol.Optional(CONF_SOURCE_GRID_POWER_ENTITY, description={"suggested_value": current})
 
 
+def _port_selector() -> vol.All:
+    return vol.All(
+        NumberSelector(NumberSelectorConfig(min=1, max=65535, step=1, mode=NumberSelectorMode.BOX)),
+        vol.Coerce(int),
+    )
+
+
+def _entry_unique_id(host: str, port: int) -> str:
+    """The host alone on the default port, as before the port was configurable.
+
+    With another port it is included, so two inverters behind one proxy address
+    can both be added.
+    """
+    return host if port == DEFAULT_PORT else f"{host}:{port}"
+
+
+async def _read_inverter(host: str, port: int) -> tuple[int | None, int | None]:
+    """Test the inverter connection; return its sensor type and battery management mode."""
+    handler = KostalModbusHandler(host, port, DEFAULT_UNIT_ID)
+    try:
+        # Detect sensor type to check for KSEM
+        sensor_type = await handler.read_uint8(REG_SENSOR_TYPE)
+        # Battery management mode — the inverter ignores every write
+        # this integration makes unless this is set to Modbus
+        battery_mgmt_mode = await handler.read_uint8(REG_BATTERY_MGMT_MODE)
+    finally:
+        await handler.close()
+    return sensor_type, battery_mgmt_mode
+
+
+async def _test_ksem(host: str, port: int) -> None:
+    """Read a KSEM register: a proxy accepts the connection even when the meter does not answer."""
+    handler = KostalModbusHandler(host, port, KSEM_SLAVE_ID)
+    try:
+        await handler.read_int64(REG_KSEM_ENERGY_IMPORTED)
+    finally:
+        await handler.close()
+
+
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Kostal Modbus Control."""
 
@@ -93,24 +132,15 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         
         if user_input is not None:
-            handler = KostalModbusHandler(
-                user_input[CONF_HOST],
-                DEFAULT_PORT,
-                DEFAULT_UNIT_ID,
-            )
+            host = user_input[CONF_HOST].strip()
+            port = user_input[CONF_PORT]
             try:
-                await handler.connect()
-                # Detect sensor type to check for KSEM
-                sensor_type = await handler.read_uint8(REG_SENSOR_TYPE)
-                # Battery management mode — the inverter ignores every write
-                # this integration makes unless this is set to Modbus
-                battery_mgmt_mode = await handler.read_uint8(REG_BATTERY_MGMT_MODE)
-                await handler.close()
+                sensor_type, battery_mgmt_mode = await _read_inverter(host, port)
             except Exception:
                 errors["base"] = "cannot_connect"
             else:
-                self._inverter_data = dict(user_input)
-                await self.async_set_unique_id(user_input[CONF_HOST])
+                self._inverter_data = {**user_input, CONF_HOST: host}
+                await self.async_set_unique_id(_entry_unique_id(host, port))
                 self._abort_if_unique_id_configured()
                 self._sensor_type = sensor_type
                 self._battery_mgmt_mode = battery_mgmt_mode
@@ -129,6 +159,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         data_schema = vol.Schema(
             {
                 vol.Required(CONF_HOST): str,
+                vol.Required(CONF_PORT, default=DEFAULT_PORT): _port_selector(),
                 vol.Required(CONF_MODBUS_TIMEOUT, default=DEFAULT_MODBUS_TIMEOUT): int,
                 vol.Required(CONF_INVERTER_TYPE, default=INVERTER_TYPE_HYBRID): SelectSelector(
                     SelectSelectorConfig(
@@ -144,7 +175,73 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(
             step_id="user",
-            data_schema=data_schema,
+            data_schema=self.add_suggested_values_to_schema(data_schema, user_input),
+            errors=errors,
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change the addresses and ports of an existing entry."""
+        entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
+        if entry is None:
+            return self.async_abort(reason="entry_not_found")
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            host = user_input[CONF_HOST].strip()
+            port = user_input[CONF_PORT]
+            ksem_host = user_input.get(CONF_KSEM_HOST, "").strip()
+            ksem_port = user_input[CONF_KSEM_PORT]
+            unique_id = _entry_unique_id(host, port)
+            if any(
+                other.unique_id == unique_id and other.entry_id != entry.entry_id
+                for other in self._async_current_entries()
+            ):
+                return self.async_abort(reason="already_configured")
+
+            try:
+                await _read_inverter(host, port)
+            except Exception:
+                errors["base"] = "cannot_connect"
+            if not errors and ksem_host:
+                try:
+                    await _test_ksem(ksem_host, ksem_port)
+                except Exception:
+                    errors["base"] = "cannot_connect_ksem"
+
+            if not errors:
+                data = {**entry.data, CONF_HOST: host, CONF_PORT: port}
+                # Empty host = no KSEM
+                data.pop(CONF_KSEM_HOST, None)
+                data.pop(CONF_KSEM_PORT, None)
+                if ksem_host:
+                    data[CONF_KSEM_HOST] = ksem_host
+                    data[CONF_KSEM_PORT] = ksem_port
+                # Keep a title the user has chosen
+                title = entry.title
+                if title == f"Kostal {entry.data[CONF_HOST]}":
+                    title = f"Kostal {host}"
+                self.hass.config_entries.async_update_entry(
+                    entry, data=data, title=title, unique_id=unique_id
+                )
+                # The entry's update listener only applies options, so reload here
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                return self.async_abort(reason="reconfigure_successful")
+
+        data_schema = vol.Schema(
+            {
+                vol.Required(CONF_HOST): str,
+                vol.Required(CONF_PORT, default=DEFAULT_PORT): _port_selector(),
+                vol.Optional(CONF_KSEM_HOST): str,
+                vol.Required(CONF_KSEM_PORT, default=DEFAULT_KSEM_PORT): _port_selector(),
+            }
+        )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                data_schema, user_input if user_input is not None else entry.data
+            ),
             errors=errors,
         )
 
@@ -207,15 +304,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             ksem_host = user_input.get(CONF_KSEM_HOST, "").strip()
             if ksem_host:
-                # Test connection to KSEM
-                ksem_handler = KostalModbusHandler(ksem_host, KSEM_PORT, KSEM_SLAVE_ID)
+                ksem_port = user_input[CONF_KSEM_PORT]
                 try:
-                    await ksem_handler.connect()
-                    await ksem_handler.close()
+                    await _test_ksem(ksem_host, ksem_port)
                 except Exception:
                     errors["base"] = "cannot_connect_ksem"
                 else:
                     self._inverter_data[CONF_KSEM_HOST] = ksem_host
+                    self._inverter_data[CONF_KSEM_PORT] = ksem_port
             # Empty host = skip KSEM
             if not errors:
                 inverter_host = self._inverter_data[CONF_HOST]
@@ -226,13 +322,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         data_schema = vol.Schema(
             {
-                vol.Optional(CONF_KSEM_HOST, default=""): str,
+                vol.Optional(CONF_KSEM_HOST): str,
+                vol.Required(CONF_KSEM_PORT, default=DEFAULT_KSEM_PORT): _port_selector(),
             }
         )
 
         return self.async_show_form(
             step_id="ksem",
-            data_schema=data_schema,
+            data_schema=self.add_suggested_values_to_schema(data_schema, user_input),
             errors=errors,
         )
 

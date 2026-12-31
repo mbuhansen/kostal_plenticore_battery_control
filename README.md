@@ -36,7 +36,7 @@ Step 3 is not optional. The inverter reports its battery management mode in regi
 
 In the first two modes the inverter **silently ignores** every write — the switches turn on, no error appears anywhere, and the battery simply does nothing. Setup reads register `1080` and shows a warning screen if it is not `0x02`, but lets you continue anyway so you can fix the inverter setting afterwards. The `Battery Management Mode` diagnostic sensor shows the current mode at any time.
 
-> Port **1502** and Unit ID **71** are fixed and used automatically — no manual configuration needed.
+> The integration uses port **1502** by default, and the port can be changed. Unit ID **71** is fixed and used automatically.
 
 ## Installation
 
@@ -55,13 +55,14 @@ In the first two modes the inverter **silently ignores** every write — the swi
 2.  Click **Add Integration**.
 3.  Search for **"Kostal Plenticore Battery Control"**.
 4.  Enter your inverter details:
-    *   **Host:** IP address of the inverter.
+    *   **Host:** IP address of the inverter, or of a [Modbus proxy](#connecting-through-a-modbus-proxy).
+    *   **Port:** `1502` unless you connect through a proxy that uses another port.
     *   **Modbus Timeout:** Must match the timeout set in the Inverter Web UI — this keeps the Modbus session alive.
     *   **Inverter Type:**
         *   **Plenticore Hybrid** — charge/discharge power is controlled through register `1034` (battery DC power setpoint in W).
         *   **Plenticore BI / Battery Inverter** — charge/discharge power is controlled through register `1026` (battery AC power setpoint in W).
 5.  If battery management is not set to Modbus, a warning screen appears explaining what to change in the Inverter Web UI. Setup continues when you submit it.
-6.  If the inverter reports a **KOSTAL Smart Energy Meter** as its connected meter (sensor type `0x03`), a second step offers to add the KSEM's IP address. This is optional — leave it empty to skip. With it configured, the integration opens a second Modbus connection to the KSEM (port `502`, unit ID `1`) and adds the energy and power-flow sensors listed below.
+6.  If the inverter reports a **KOSTAL Smart Energy Meter** as its connected meter (sensor type `0x03`), a second step offers to add the KSEM's IP address and port. This is optional — leave it empty to skip. With it configured, the integration opens a second Modbus connection to the KSEM (port `502` by default, unit ID `1`) and adds the energy and power-flow sensors listed below.
 7.  If the inverter reports **no smart meter** (sensor type `0xFF`, or the register cannot be read), a step offers to pick a Home Assistant **grid power entity** instead. This is optional — leave it empty to skip, and the charge/discharge switches work as usual. See [Grid Control Without a Smart Meter](#grid-control-without-a-smart-meter).
 
 After setup, **Configure** on the integration holds the discharge hold options and the grid control options (the grid power entity and its tuning values). Saved options take effect straight away, without a reload, except adding or removing the grid power entity, which reloads the integration. Everything else is controlled through entities.
@@ -69,6 +70,21 @@ After setup, **Configure** on the integration holds the discharge hold options a
 **Discharge hold SOC offset** (0–10%, 0% by default, which leaves the holds as described below) is added on top of every discharge hold's minimum SOC: Predbat's reserve hold (reserve + offset), the Predbat hold in `Charge Start` (`best_charge_limit` + offset), `Block Discharge` and `Hold for car` while `Charge Start` is on (SoC + offset). With the minimum SOC right at the SoC, the SoC the BMS reports can rise one point once the battery stops; the inverter then sees the SoC above the minimum and starts discharging again for a few minutes before it stops. Raising the offset keeps the minimum SOC above that rebound. A minimum SOC above the SoC can make the inverter drop out of FeedIn about every 10 minutes while PV charges the battery, so leave the offset at 0 unless the restarts are a problem.
 
 **Hold through the discharge limit (1040)** (on by default) makes all of those holds block `1040` instead of writing the minimum SOC (`1042`). `Block Discharge` and `Hold for car` while `Charge Start` is on write `1040 = 0` for as long as they are active. The Predbat reserve hold writes it once the SoC is at or below the reserve + offset, and the Predbat hold in `Charge Start` once the SoC is at or below `best_charge_limit + 1%` + offset. They write the battery's maximum back when the SoC is above that or the hold ends. If `1040` is still blocked when the battery is charged, or `Discharge Start` or `Inverter Control` runs, it is written back then, in either setting. The inverter keeps running and does not drop out of FeedIn, but its own standby draw (typically around 170–260 W) can still come from the battery. If the battery delivers more than 50 W for 30 seconds while `1040` is blocked, the current SoC is also written as the minimum SOC, which stops the battery at 0 A. That applies to `Block Discharge` and the Predbat holds. It follows a rising SoC and does not go down again, and it stays in force until the hold ends or the SoC is above the hold. The inverter may then stop feeding in, for example at night. The sections below describe the holds through the minimum SOC, which is what is used with this option off; with it on, `1040` is used as described here.
+
+### Changing the Connection
+
+**Reconfigure** in the integration's three-dot menu changes the IP address and port of the inverter and the KSEM without removing the integration. Leave the KSEM address empty to stop using it. The new connection is tested before it is saved, and the integration then reloads.
+
+### Connecting Through a Modbus Proxy
+
+A Modbus proxy lets several clients share one connection to the inverter. Enter the proxy's IP address and the port it uses for the inverter, and likewise for the KSEM. The proxy must:
+
+*   give the inverter and the KSEM an address and port combination each,
+*   pass on unit ID `71` for the inverter and `1` for the KSEM,
+*   allow writes, otherwise the battery cannot be controlled,
+*   pass on requests without caching, because the control loops need current values.
+
+Only one system should control the battery at a time, also through a proxy. On inverters without register `58`, the `Software Version` sensor stays unknown through a proxy, because the version is then read from the inverter's web API at the configured IP address.
 
 ## Entities Explained
 

@@ -277,7 +277,8 @@ SENSOR_INVERTER_CONTROL_HOUSE_LOAD = "inverter_control_house_load"
 
 # KSEM (KOSTAL Smart Energy Meter) Modbus configuration
 CONF_KSEM_HOST = "ksem_host"
-KSEM_PORT = 502
+CONF_KSEM_PORT = "ksem_port"
+DEFAULT_KSEM_PORT = 502
 KSEM_SLAVE_ID = 1
 KSEM_SCALE = 0.0001                   # int64 raw → kWh
 REG_KSEM_ENERGY_IMPORTED = 512        # Consumption from grid (int64)
